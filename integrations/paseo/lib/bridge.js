@@ -2059,10 +2059,16 @@ export function createPaseoBridge(deps = {}, options = {}) {
     return { checkouts: paseoCheckouts(worktreesBase(), root) }
   }
 
+  const physicalPath = (path) => {
+    try { return realpathSync(path) } catch { return resolve(path) }
+  }
+
   /**
    * Resolve creation ownership from a fresh, complete project list. Path aliases are the same directory; a linked
    * worktree can use its main checkout's project. Names and remotes never identify a project (clones stay separate).
-   * An unavailable list or several matching records is not permission to allocate another project or guess one.
+   * Distinct physical roots remain ambiguous; duplicate Paseo records that resolve to the exact same physical
+   * directory (e.g. /home vs /data00/home symlink aliases) deterministically pick one canonical project so path-only
+   * creation is not bricked on symlinked hosts.
    */
   async function projectAt(dir) {
     let res
@@ -2077,29 +2083,47 @@ export function createPaseoBridge(deps = {}, options = {}) {
     }
     if (!res.projects.length) return undefined
     // Do not use the display cache: a symlink may have moved since the last session list.
-    const physical = (path) => {
-      try { return realpathSync(path) } catch { return resolve(path) }
-    }
-    const roots = new Set([physical(dir)])
+    const roots = new Set([physicalPath(dir)])
     try {
       // Older Git versions do not support --path-format. The common directory is relative to this command's cwd.
       const { stdout } = await readGit('git', ['-C', dir, 'rev-parse', '--show-toplevel', '--git-common-dir'],
         { encoding: 'utf8', timeout: 5000, maxBuffer: 64 * 1024, env: { ...process.env, LC_ALL: 'C' } })
       const [top, common] = stdout.trim().split('\n')
       if (!top || !common) throw new Error('Git returned no checkout identity')
-      roots.add(physical(top))
-      const gitDir = physical(resolve(dir, common))
+      roots.add(physicalPath(top))
+      const gitDir = physicalPath(resolve(dir, common))
       roots.add(basename(gitDir) === '.git' ? dirname(gitDir) : gitDir)
     } catch (err) {
       if (err.code !== 128 || !/not a git repository/i.test(err.stderr ?? '')) {
         throw new RpcError('Cannot identify this checkout. Retry before creating anything.', 'project_unavailable')
       }
     }
-    const matches = new Set(res.projects.filter((p) => !p.archivedAt && roots.has(physical(p.projectRootPath))).map((p) => p.projectId))
-    if (matches.size > 1) {
+    const unique = [...new Map(
+      res.projects
+        .filter((p) => !p.archivedAt && roots.has(physicalPath(p.projectRootPath)))
+        .map((p) => [p.projectId, { project: p, phys: physicalPath(p.projectRootPath) }]),
+    ).values()]
+    if (unique.length <= 1) return unique[0]?.project.projectId
+    const physicalRoots = new Set(unique.map((u) => u.phys))
+    if (physicalRoots.size > 1) {
       throw new RpcError('More than one Paseo project matches this folder. Choose a workspace in the intended project.', 'project_ambiguous')
     }
-    return matches.values().next().value
+    const workspaceCount = (projectId) => {
+      let count = 0
+      for (const d of workspaces.values()) if (d.projectId === projectId) count++
+      return count
+    }
+    unique.sort((a, b) => {
+      const aCanonical = resolve(a.project.projectRootPath) === a.phys ? 0 : 1
+      const bCanonical = resolve(b.project.projectRootPath) === b.phys ? 0 : 1
+      if (aCanonical !== bCanonical) return aCanonical - bCanonical
+      const countDiff = workspaceCount(b.project.projectId) - workspaceCount(a.project.projectId)
+      if (countDiff !== 0) return countDiff
+      return a.project.projectId.localeCompare(b.project.projectId)
+    })
+    const picked = unique[0].project.projectId
+    log(`paseo: resolved ${unique.length} symlink-alias projects at ${unique[0].phys} to ${picked}`)
+    return picked
   }
 
   /** Paseo's worktrees root: its config's worktrees.root, else <Paseo home>/worktrees (its config.js resolveWorktreesRoot). */
@@ -2147,6 +2171,7 @@ export function createPaseoBridge(deps = {}, options = {}) {
     if (from && !from.projectId) throw new RpcError('Paseo did not report this workspace\'s project. Refresh the list.', 'project_unavailable')
     const projectId = from ? from.projectId : await projectAt(cwd)
     if (projectId) source.projectId = projectId
+    else if (!from) source.cwd = physicalPath(cwd)
     const req = { source }
     if (typeof params.key === 'string' && params.key) req.idempotencyKey = params.key.slice(0, 512)
     const res = await paseo.request('workspace.create.request', req, { timeoutMs: Math.max(deadline - Date.now(), 1000) })
@@ -2335,6 +2360,9 @@ export function createPaseoBridge(deps = {}, options = {}) {
           if (!workspaces.get(d.id)?.project) keepWorkspace(d)
           workspaceId = d.id
           scheduleWorkspaces(0)
+        } else {
+          // No existing Paseo project yet: canonicalize cwd so Paseo registers the physical root, not a symlink alias.
+          config.cwd = physicalPath(cwd)
         }
       }
       return attempt(true, true)

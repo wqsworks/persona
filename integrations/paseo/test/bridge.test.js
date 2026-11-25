@@ -2459,25 +2459,51 @@ test('path-only worktrees and direct Agent starts reuse the unique physical proj
   assert.deepEqual(req.source, { kind: 'directory', path: folder, projectId: 'prj_notes' })
 })
 
-test('ambiguous projects refuse both path-only creation routes; an explicit workspace keeps its own project', async (t) => {
+test('ambiguous distinct-root projects refuse both path-only creation routes; an explicit workspace keeps its own project', async (t) => {
   const f = projectFixture(t)
+  const tree = join(f.dir, 'linked-ambig')
+  f.git(f.repo, 'worktree', 'add', '-b', 'linked-ambig', tree)
   const w = workspaceDescriptor({ workspaceDirectory: f.alias, projectId: 'prj_original' })
   const { fake, node } = await setup(t, { workspaces: [w] })
   await until('the workspace', () => node.last('runtime.workspaces'))
-  let projects = [f.project('prj_duplicate', f.repo), f.project('prj_original', f.alias)]
+  let projects = [f.project('prj_worktree', tree), f.project('prj_original', f.repo)]
   fake.handlers['project.list.request'] = () => ({ payload: { projects } })
   for (const order of [projects, [...projects].reverse()]) {
     projects = order
-    await assert.rejects(makeTree(node, f.repo), (e) => e.code === 'project_ambiguous')
-    await assert.rejects(call(node, 'session.start', { cwd: f.repo, launcher: 'my-codex' }), (e) => e.code === 'project_ambiguous')
+    await assert.rejects(makeTree(node, tree), (e) => e.code === 'project_ambiguous')
+    await assert.rejects(call(node, 'session.start', { cwd: tree, launcher: 'my-codex' }), (e) => e.code === 'project_ambiguous')
   }
   assert.equal(fake.requestsOf('workspace.create.request').length, 0)
   assert.equal(fake.requestsOf('agent.create.request').length, 0)
   fake.handlers['project.list.request'] = () => ({ type: 'rpc_error', payload: { error: 'Unavailable', code: 'unavailable' } })
-  await makeTree(node, f.repo, { workspace_id: w.id })
+  await makeTree(node, tree, { workspace_id: w.id })
   assert.equal(fake.requestsOf('workspace.create.request').at(-1).source.projectId, 'prj_original')
   await call(node, 'session.start', { cwd: f.alias, workspace_id: w.id, launcher: 'my-codex' })
   assert.equal(fake.requestsOf('agent.create.request').at(-1).workspaceId, w.id)
+})
+
+test('symlink-alias duplicate projects at one physical root resolve deterministically to the canonical path', async (t) => {
+  const f = projectFixture(t)
+  const { fake, node } = await setup(t)
+  let projects = [f.project('prj_canonical', f.repo), f.project('prj_alias', f.alias)]
+  fake.handlers['project.list.request'] = () => ({ payload: { projects } })
+  for (const order of [projects, [...projects].reverse()]) {
+    projects = order
+    await makeTree(node, f.alias)
+    assert.equal(fake.requestsOf('workspace.create.request').at(-1).source.projectId, 'prj_canonical')
+    await call(node, 'session.start', { cwd: f.alias, launcher: 'my-codex' })
+    assert.equal(fake.requestsOf('workspace.create.request').at(-1).source.projectId, 'prj_canonical')
+  }
+})
+
+test('path-only creation with no existing Paseo project canonicalizes symlink cwd before calling Paseo', async (t) => {
+  const f = projectFixture(t)
+  const { fake, node } = await setup(t)
+  fake.handlers['project.list.request'] = () => ({ payload: { projects: [] } })
+  await makeTree(node, f.alias)
+  assert.equal(fake.requestsOf('workspace.create.request').at(-1).source.cwd, f.repo)
+  await call(node, 'session.start', { cwd: f.alias, launcher: 'my-codex' })
+  assert.equal(fake.requestsOf('agent.create.request').at(-1).config.cwd, f.repo)
 })
 
 for (const [name, reply] of [
